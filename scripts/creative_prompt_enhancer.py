@@ -1995,6 +1995,31 @@ CPE_TOGGLE_STYLE_HTML = """
     opacity: 0.8 !important;
     user-select: none !important;
 }
+.cpe-author-wrap,
+.cpe-author-wrap > div,
+.cpe-author-wrap .prose {
+    padding: 0 !important;
+    margin: 0 !important;
+    min-height: 0 !important;
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+}
+.cpe-author-wrap {
+    margin-top: -2px !important;
+}
+.cpe-author-tag {
+    text-align: right !important;
+    font-size: 10px !important;
+    font-weight: 500 !important;
+    letter-spacing: 0.3px !important;
+    color: var(--body-text-color, #e0e0e0) !important;
+    opacity: 0.18 !important;
+    line-height: 1.1 !important;
+    padding: 0 2px !important;
+    user-select: none !important;
+    pointer-events: none !important;
+}
 </style>
 """
 
@@ -2071,6 +2096,8 @@ class CreativePromptEnhancerScript(scripts.Script):
                 enhance_btn = gr.Button("Enhance", variant="primary", scale=2, elem_id=f"{pfx}btn_enhance")
                 apply_btn = gr.Button("Apply to Main Prompt", variant="secondary", scale=2, elem_id=f"{pfx}btn_apply")
                 clear_btn = gr.Button("Clear", variant="secondary", scale=1, elem_id=f"{pfx}btn_clear")
+
+            gr.HTML('<div class="cpe-author-tag">by Cj</div>', elem_classes=["cpe-author-wrap"])
 
             main_prompt_comp = (
                 CreativePromptEnhancerScript.img2img_prompt_box if is_img2img
