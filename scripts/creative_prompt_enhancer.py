@@ -281,6 +281,11 @@ def clean_generated_text(raw_output: str) -> str:
     elif "<think>" in raw_output:
         raw_output = raw_output.replace("<think>", "").strip()
 
+    if "</thinking>" in raw_output:
+        raw_output = raw_output.rpartition("</thinking>")[-1].strip()
+    elif "<thinking>" in raw_output:
+        raw_output = raw_output.replace("<thinking>", "").strip()
+
     if (raw_output.startswith('"') and raw_output.endswith('"')) or (raw_output.startswith("'") and raw_output.endswith("'")):
         raw_output = raw_output[1:-1].strip()
 
@@ -468,35 +473,161 @@ def ensure_model_installed() -> str:
 _CACHED_ENCODERS: dict[str, dict] = {}
 
 
+def get_text_encoder_search_dirs() -> list[str]:
+    """
+    Collects all directories where Forge NEO may store text encoders, including:
+    - default models/text_encoder, models/clip, models/text_encoders, models/LLM
+    - --text-encoder-dirs and --vae-dirs (including paths populated by --forge-ref-a1111-home)
+    - explicit --forge-ref-a1111-home subdirectories if present
+    """
+    candidates: list[str] = [
+        os.path.join(models_path, "text_encoder"),
+        os.path.join(models_path, "text_encoders"),
+        os.path.join(models_path, "clip"),
+        os.path.join(models_path, "LLM"),
+    ]
+
+    cmd_opts = getattr(shared, "cmd_opts", None)
+    if cmd_opts is not None:
+        for attr in ("text_encoder_dirs", "vae_dirs"):
+            dirs = getattr(cmd_opts, attr, None) or []
+            for d in dirs:
+                if d:
+                    candidates.append(str(d))
+
+        a1111_home = getattr(cmd_opts, "forge_ref_a1111_home", None)
+        if a1111_home:
+            home_str = str(a1111_home)
+            for rel in ("text_encoder", "text_encoders", "clip", os.path.join("models", "text_encoder"), os.path.join("models", "text_encoders"), os.path.join("models", "clip")):
+                candidates.append(os.path.join(home_str, rel))
+
+    seen: set[str] = set()
+    unique_dirs: list[str] = []
+    for d in candidates:
+        norm = os.path.normcase(os.path.abspath(d))
+        if norm not in seen and os.path.isdir(d):
+            seen.add(norm)
+            unique_dirs.append(os.path.abspath(d))
+    return unique_dirs
+
+
+def _classify_encoder_entry(fname: str, full_path: str) -> dict:
+    flock = fname.lower()
+    if "vae" in flock:
+        return {"name": fname, "path": full_path, "type": "VAE", "can_generate": False}
+    if any(kw in flock for kw in ("clip", "t5", "umt5", "minimax", "h3", "32b")):
+        return {"name": fname, "path": full_path, "type": "Embedding-Only", "can_generate": False}
+    if any(kw in flock for kw in ("qwen", "ernie", "ministral", "gemma", "phi-4", "llama")):
+        return {"name": fname, "path": full_path, "type": "Generative LLM", "can_generate": True, "device": "GPU"}
+    return {"name": fname, "path": full_path, "type": "Unknown", "can_generate": False}
+
+
+def resolve_text_encoder_path(selected_model: str) -> str:
+    """
+    Resolves a text encoder filename, relative path, or absolute path across:
+    1. Direct / existing path
+    2. Forge active additional_modules settings
+    3. modules_forge.main_entry.module_list
+    4. Cached scan entries
+    5. Recursive search across all Forge text encoder directories (--forge-ref-a1111-home, --text-encoder-dirs, etc.)
+    """
+    if not selected_model:
+        return ""
+
+    if os.path.exists(selected_model):
+        return os.path.abspath(selected_model)
+
+    target_norm = os.path.normpath(selected_model).lower()
+    target_base = os.path.basename(selected_model).lower()
+
+    # Check Forge's loaded module_list (covers --forge-ref-a1111-home, --text-encoder-dirs, --vae-dirs)
+    try:
+        from modules_forge import main_entry
+        for key, path_val in getattr(main_entry, "module_list", {}).items():
+            p_str = str(path_val)
+            if os.path.exists(p_str):
+                if (
+                    str(key).lower() == target_norm
+                    or os.path.basename(p_str).lower() == target_base
+                    or p_str.lower().endswith(os.sep + target_norm)
+                ):
+                    return os.path.abspath(p_str)
+    except Exception:
+        pass
+
+    # Check cached scan map
+    if _CACHED_ENCODERS:
+        for key, info in _CACHED_ENCODERS.items():
+            p_str = info.get("path", "")
+            if p_str and os.path.exists(p_str):
+                if key.lower() == target_base or os.path.basename(p_str).lower() == target_base:
+                    return os.path.abspath(p_str)
+
+    # Walk all configured text encoder directories
+    search_dirs = get_text_encoder_search_dirs()
+    for base_dir in search_dirs:
+        direct = os.path.join(base_dir, selected_model)
+        if os.path.exists(direct):
+            return os.path.abspath(direct)
+
+        for root, dirs, files in os.walk(base_dir):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            for d in dirs:
+                if d.lower() == target_base:
+                    cand_dir = os.path.join(root, d)
+                    if os.path.exists(os.path.join(cand_dir, "config.json")):
+                        return os.path.abspath(cand_dir)
+            for f in files:
+                if f.lower() == target_base:
+                    return os.path.abspath(os.path.join(root, f))
+
+    return ""
+
+
 def scan_available_text_encoders(force: bool = False) -> dict[str, dict]:
     """
-    Scans text_encoder directory and classifies all available encoders silently.
+    Scans all Forge text_encoder directories (including --forge-ref-a1111-home / --text-encoder-dirs)
+    and classifies all available encoders silently.
     """
     global _CACHED_ENCODERS
     if not force and _CACHED_ENCODERS:
         return _CACHED_ENCODERS
 
-    encoder_dir = os.path.join(models_path, "text_encoder")
-    results = {}
-    if not os.path.exists(encoder_dir):
-        return results
+    results: dict[str, dict] = {}
+    valid_exts = (".safetensors", ".sft", ".gguf", ".pt", ".bin")
 
-    for fname in sorted(os.listdir(encoder_dir)):
-        flock = fname.lower()
-        if not (flock.endswith(".safetensors") or os.path.isdir(os.path.join(encoder_dir, fname))):
-            continue
+    # 1. Include entries already discovered by Forge's main_entry.module_list
+    try:
+        from modules_forge import main_entry
+        for _, path_val in getattr(main_entry, "module_list", {}).items():
+            p_str = os.path.abspath(str(path_val))
+            if os.path.isfile(p_str) and p_str.lower().endswith(valid_exts):
+                fname = os.path.basename(p_str)
+                if fname not in results:
+                    results[fname] = _classify_encoder_entry(fname, p_str)
+    except Exception:
+        pass
 
-        if "vae" in flock:
-            info = {"name": fname, "type": "VAE", "can_generate": False}
-        elif any(kw in flock for kw in ("clip", "t5", "umt5", "minimax", "h3", "32b")):
-            info = {"name": fname, "type": "Embedding-Only", "can_generate": False}
-        elif any(kw in flock for kw in ("qwen", "ernie", "ministral", "gemma", "phi-4", "llama")):
-            is_cpu = ("3.5" in flock or "35" in flock) and "9b" in flock
-            info = {"name": fname, "type": "Generative LLM", "can_generate": True, "device": "CPU" if is_cpu else "GPU"}
-        else:
-            info = {"name": fname, "type": "Unknown", "can_generate": False}
+    # 2. Walk all Forge text encoder search directories (including subfolders)
+    for encoder_dir in get_text_encoder_search_dirs():
+        for root, dirs, files in os.walk(encoder_dir):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            # Check subdirectories that are standalone HF model folders (e.g., Phi-4-bnb-4bit)
+            keep_dirs = []
+            for d in sorted(dirs):
+                full_d = os.path.join(root, d)
+                if os.path.exists(os.path.join(full_d, "config.json")):
+                    if d not in results:
+                        results[d] = _classify_encoder_entry(d, full_d)
+                else:
+                    keep_dirs.append(d)
+            dirs[:] = keep_dirs
 
-        results[fname] = info
+            for fname in sorted(files):
+                if fname.lower().endswith(valid_exts):
+                    full_f = os.path.join(root, fname)
+                    if fname not in results:
+                        results[fname] = _classify_encoder_entry(fname, full_f)
 
     _CACHED_ENCODERS = results
     return results
@@ -572,6 +703,12 @@ def get_active_forge_encoder() -> tuple[str, str, bool]:
         preset_modules = getattr(opts, "forge_additional_modules", [])
     if not preset_modules:
         try:
+            from modules import sd_models
+            preset_modules = (getattr(sd_models.model_data, "forge_loading_parameters", None) or {}).get("additional_modules", [])
+        except Exception:
+            pass
+    if not preset_modules:
+        try:
             import json
             cfg_path = os.path.abspath("config.json")
             if os.path.exists(cfg_path):
@@ -585,12 +722,13 @@ def get_active_forge_encoder() -> tuple[str, str, bool]:
 
     encoder_name = ""
     for mod in (preset_modules or []):
-        m_base = os.path.basename(mod).lower()
+        m_base = os.path.basename(str(mod)).lower()
         # Exclude VAE files from text encoder detection
-        if "vae" in m_base or "/vae/" in mod.lower() or "\\vae\\" in mod.lower():
+        if "vae" in m_base or "/vae/" in str(mod).lower() or "\\vae\\" in str(mod).lower():
             continue
         if any(kw in m_base for kw in ("qwen", "ernie", "ministral", "gemma", "t5", "clip", "umt5", "llama", "phi")):
-            encoder_name = os.path.basename(mod)
+            resolved = resolve_text_encoder_path(str(mod))
+            encoder_name = resolved if resolved else os.path.basename(str(mod))
             break
 
     # If not explicitly configured, resolve dynamically from scanned files
@@ -953,9 +1091,10 @@ def _load_forge_encoder_self_contained(selected_model: str):
 
     _unload_forge_encoder_self_contained()
 
-    model_path = os.path.join(models_path, "text_encoder", selected_model)
-    if not os.path.exists(model_path):
-        raise FileNotFoundError(f"Text encoder file not found: {model_path}")
+    model_path = resolve_text_encoder_path(selected_model)
+    if not model_path or not os.path.exists(model_path):
+        searched = ", ".join(get_text_encoder_search_dirs()) or os.path.join(models_path, "text_encoder")
+        raise FileNotFoundError(f"Text encoder file '{selected_model}' not found in: {searched}")
 
     from backend import memory_management
     from backend.utils import load_torch_file, read_arbitrary_config
@@ -965,7 +1104,7 @@ def _load_forge_encoder_self_contained(selected_model: str):
     from transformers import AutoTokenizer
     from backend.patcher.clip import CLIP
 
-    fname_lower = selected_model.lower()
+    fname_lower = os.path.basename(model_path).lower()
 
     # Fast header inspection via safetensors keys
     keys = set()
@@ -991,6 +1130,8 @@ def _load_forge_encoder_self_contained(selected_model: str):
 
     # 1. Qwen 3.5 9B GDN (MOSS Image)
     if has_linear_attn or "3.5" in fname_lower or "qwen35" in fname_lower:
+        if "4b" in fname_lower and "9b" not in fname_lower:
+            raise ValueError(f"Qwen 3.5 4B ('{os.path.basename(model_path)}') is not supported as Qwen35_9B; falling back to Phi-4.")
         repo_path = os.path.abspath("backend/huggingface/OpenMOSS-Team/MOSS-Image-SFT")
         config_path = os.path.join(repo_path, "text_encoder")
         tok_path = os.path.join(repo_path, "tokenizer")
@@ -1003,8 +1144,9 @@ def _load_forge_encoder_self_contained(selected_model: str):
         from backend.nn.llm.llama import Qwen35_9B
         from backend.text_processing.moss_image_engine import Qwen359BEngine
 
+        device = memory_management.get_torch_device()
         with no_init_weights():
-            with using_forge_operations(device=memory_management.cpu, dtype=torch.bfloat16, manual_cast_enabled=True, extra_dtype=quant_config):
+            with using_forge_operations(device=device, dtype=torch.bfloat16, manual_cast_enabled=True, extra_dtype=quant_config):
                 model = Qwen35_9B(config)
                 model.model.lm_head = torch.nn.Linear(4096, 248320, bias=False)
 
@@ -1208,6 +1350,17 @@ def _unload_forge_encoder_self_contained():
     if _CURRENT_FORGE_ENCODER_DATA is not None:
         try:
             _, clip, encoder, tokenizer, transformer, core, _ = _CURRENT_FORGE_ENCODER_DATA
+            try:
+                from backend import memory_management
+                patcher = getattr(clip, "patcher", None)
+                if patcher is not None:
+                    for i in range(len(memory_management.current_loaded_models) - 1, -1, -1):
+                        cur = memory_management.current_loaded_models[i]
+                        if cur.model is patcher:
+                            cur.model_unload()
+                            memory_management.current_loaded_models.pop(i)
+            except Exception:
+                pass
             del clip, encoder, tokenizer, transformer, core
         except Exception:
             pass
@@ -1215,6 +1368,174 @@ def _unload_forge_encoder_self_contained():
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+
+def _qwen35_forward_step(
+    core,
+    token_ids: torch.Tensor,
+    position_ids: torch.Tensor,
+    layer_states: list,
+    compute_dtype: torch.dtype,
+):
+    """
+    Fast GPU-native prefill + O(1) recurrent GatedDeltaNet & GQA KV-cache decode step
+    for Forge NEO's Qwen35_9B (Qwen 3.5 9B GDN).
+    """
+    from backend.nn.llm.llama import (
+        apply_partial_rope,
+        attention_function,
+        precompute_freqs_cis,
+        torch_chunk_gated_delta_rule,
+    )
+
+    x = core.embed_tokens(token_ids).to(dtype=compute_dtype)
+    batch_size, seq_len, _ = x.shape
+
+    rotary_dim = int(core.config.head_dim * core.config.partial_rotary_factor)
+    freqs_cis = precompute_freqs_cis(
+        rotary_dim,
+        position_ids,
+        core.config.rope_theta,
+        core.config.rope_scale,
+        core.config.mrope_section,
+        interleaved_mrope=True,
+        device=x.device,
+    )
+
+    causal_mask = None
+    if seq_len > 1:
+        causal_mask = (
+            torch.empty(seq_len, seq_len, dtype=x.dtype, device=x.device)
+            .fill_(torch.finfo(x.dtype).min / 4)
+            .triu_(1)
+        )
+
+    next_states = []
+    for i, layer in enumerate(core.layers):
+        prev_state = layer_states[i]
+        h_in = layer.input_layernorm(x)
+
+        if layer.layer_type == "linear_attention":
+            gdn = layer.linear_attn
+            proj = gdn.in_proj_qkv(h_in)
+            z = gdn.in_proj_z(h_in)
+            b = gdn.in_proj_b(h_in)
+            a = gdn.in_proj_a(h_in)
+
+            g_decay = -gdn.A_log.to(x.device, torch.float32).exp()
+            dt_bias = gdn.dt_bias.to(x.device, torch.float32)
+
+            if prev_state is None:
+                mixed_qkv_t = proj.transpose(1, 2)
+                k_size = gdn.conv_kernel_size
+                if seq_len >= k_size - 1:
+                    conv_state = mixed_qkv_t[:, :, -(k_size - 1):].contiguous()
+                else:
+                    conv_state = F.pad(mixed_qkv_t, (k_size - 1 - seq_len, 0)).contiguous()
+
+                mixed_qkv = F.silu(gdn.conv1d(mixed_qkv_t)[:, :, :seq_len]).transpose(1, 2)
+                query, key, value = mixed_qkv.split([gdn.key_dim, gdn.key_dim, gdn.value_dim], dim=-1)
+
+                beta = b.sigmoid()
+                g = g_decay * F.softplus(a.float() + dt_bias)
+
+                query = query.reshape(batch_size, seq_len, gdn.num_key_heads, gdn.key_head_dim)
+                key = key.reshape(batch_size, seq_len, gdn.num_key_heads, gdn.key_head_dim)
+                value = value.reshape(batch_size, seq_len, gdn.num_value_heads, gdn.value_head_dim)
+                if gdn.num_value_heads != gdn.num_key_heads:
+                    rep = gdn.num_value_heads // gdn.num_key_heads
+                    query = query.repeat_interleave(rep, dim=2)
+                    key = key.repeat_interleave(rep, dim=2)
+
+                core_attn_out, recurrent_state = torch_chunk_gated_delta_rule(
+                    query,
+                    key,
+                    value,
+                    g=g,
+                    beta=beta,
+                    initial_state=None,
+                    output_final_state=True,
+                )
+            else:
+                conv_state, recurrent_state = prev_state
+                k_size = gdn.conv_kernel_size
+                conv_in = torch.cat([conv_state, proj.transpose(1, 2)], dim=-1)
+                conv_state = conv_in[:, :, 1:].contiguous()
+
+                mixed_qkv = F.silu(gdn.conv1d(conv_in)[:, :, k_size - 1 : k_size]).transpose(1, 2)
+                query, key, value = mixed_qkv.split([gdn.key_dim, gdn.key_dim, gdn.value_dim], dim=-1)
+
+                beta_step = b.sigmoid().squeeze(1).float()
+                g_step = (g_decay * F.softplus(a.float() + dt_bias)).squeeze(1)
+
+                query_f = F.normalize(
+                    query.reshape(batch_size, gdn.num_key_heads, gdn.key_head_dim).float(),
+                    dim=-1,
+                ) * (gdn.key_head_dim ** -0.5)
+                key_f = F.normalize(
+                    key.reshape(batch_size, gdn.num_key_heads, gdn.key_head_dim).float(),
+                    dim=-1,
+                )
+                value_f = value.reshape(batch_size, gdn.num_value_heads, gdn.value_head_dim).float()
+                if gdn.num_value_heads != gdn.num_key_heads:
+                    rep = gdn.num_value_heads // gdn.num_key_heads
+                    query_f = query_f.repeat_interleave(rep, dim=1)
+                    key_f = key_f.repeat_interleave(rep, dim=1)
+
+                recurrent_state = recurrent_state * g_step.exp()[..., None, None]
+                v_pred = (key_f.unsqueeze(-2) @ recurrent_state).squeeze(-2)
+                v_new = (value_f - v_pred) * beta_step.unsqueeze(-1)
+                recurrent_state = recurrent_state + key_f.unsqueeze(-1) * v_new.unsqueeze(-2)
+                core_attn_out = (query_f.unsqueeze(-2) @ recurrent_state).squeeze(-2).unsqueeze(1).to(x.dtype)
+
+            core_attn_out = gdn.norm(core_attn_out.reshape(-1, gdn.value_head_dim)) * F.silu(
+                z.reshape(-1, gdn.value_head_dim)
+            )
+            h = gdn.out_proj(core_attn_out.reshape(batch_size, seq_len, -1))
+            next_states.append((conv_state, recurrent_state))
+        else:
+            attn = layer.self_attn
+            qg = attn.q_proj(h_in).view(batch_size, seq_len, attn.num_heads, attn.head_dim * 2)
+            xq, gate = qg[..., : attn.head_dim], qg[..., attn.head_dim :]
+            gate = gate.reshape(batch_size, seq_len, -1)
+
+            xk = attn.k_proj(h_in)
+            xv = attn.v_proj(h_in)
+
+            xq = attn.q_norm(xq).transpose(1, 2)
+            xk = attn.k_norm(xk.view(batch_size, seq_len, attn.num_kv_heads, attn.head_dim)).transpose(1, 2)
+            xv = xv.view(batch_size, seq_len, attn.num_kv_heads, attn.head_dim).transpose(1, 2)
+
+            xq, xk = apply_partial_rope(xq, xk, freqs_cis, attn.rotary_dim)
+
+            if prev_state is None:
+                k_cache, v_cache = xk, xv
+                attn_mask = causal_mask
+            else:
+                k_prev, v_prev = prev_state
+                k_cache = torch.cat([k_prev, xk], dim=2)
+                v_cache = torch.cat([v_prev, xv], dim=2)
+                attn_mask = None
+
+            gqa_kwargs = {"enable_gqa": True} if attn.num_heads != attn.num_kv_heads else {}
+            out = attention_function(
+                xq,
+                k_cache,
+                v_cache,
+                attn.num_heads,
+                mask=attn_mask,
+                skip_reshape=True,
+                **gqa_kwargs,
+            )
+            h = attn.o_proj(out * gate.sigmoid())
+            next_states.append((k_cache, v_cache))
+
+        x = x + h
+        x = x + layer.mlp(layer.post_attention_layernorm(x))
+
+    if core.norm is not None:
+        x = core.norm(x)
+    return x, next_states
 
 
 def generate_with_forge_encoder(
@@ -1225,7 +1546,7 @@ def generate_with_forge_encoder(
     """
     Direct autoregressive generation using Forge Text Encoders (Qwen 3.5 9B GDN,
     Qwen 3-VL 8B/4B, Qwen 2.5 VL 7B, Gemma 2, Ministral 3B).
-    Self-contained: zero external script imports.
+    Self-contained: zero external script imports. Runs on GPU with KV/GDN state caching.
     """
     from backend import memory_management
 
@@ -1234,6 +1555,8 @@ def generate_with_forge_encoder(
     maximum_tokens = max(16, min(int(maximum_tokens), 4096))
     memory_management.load_model_gpu(clip.patcher)
     device = clip.patcher.load_device
+    if device.type != "cuda" and torch.cuda.is_available():
+        device = memory_management.get_torch_device()
 
     is_qwen35 = (
         "3.5" in str(model_type).lower()
@@ -1246,6 +1569,11 @@ def generate_with_forge_encoder(
     )
 
     progress_label = "[Creative Prompt Enhancer] Preset encoder"
+    compute_dtype = (
+        torch.bfloat16
+        if (device.type == "cuda" and torch.cuda.is_bf16_supported())
+        else (torch.float16 if device.type == "cuda" else torch.float32)
+    )
 
     if is_qwen35:
         lm_head_mod = getattr(core, "lm_head", None) or getattr(getattr(core, "model", None), "lm_head", None)
@@ -1254,7 +1582,8 @@ def generate_with_forge_encoder(
 
         full_prompt = f"<|im_start|>user\n{prompt.strip()}<|im_end|>\n<|im_start|>assistant\n<think>\nDone.\n</think>\n"
         input_ids = list(tokenizer(full_prompt)["input_ids"])
-        cur_token_ids = torch.tensor([input_ids], device=device, dtype=torch.long)
+        prompt_tokens = torch.tensor([input_ids], device=device, dtype=torch.long)
+        prompt_positions = torch.arange(prompt_tokens.shape[1], device=device, dtype=torch.long).unsqueeze(0)
 
         stop_tokens = {248046, 151645, 151643}
         if hasattr(tokenizer, "eos_token_id") and tokenizer.eos_token_id is not None:
@@ -1263,20 +1592,33 @@ def generate_with_forge_encoder(
             stop_tokens.add(tokenizer.pad_token_id)
 
         generated = []
+        print(f"[Creative Prompt Enhancer] Running Qwen 3.5 9B on {device} ({compute_dtype}) with GDN+KV cache...")
         print(f"{progress_label}: {_format_progress_bar(0, maximum_tokens)}", end="", flush=True)
         try:
             with torch.inference_mode():
+                layer_states = [None] * len(core.layers)
+                hidden, layer_states = _qwen35_forward_step(
+                    core, prompt_tokens, prompt_positions, layer_states, compute_dtype
+                )
+                next_pos = prompt_tokens.shape[1]
+
                 for step in range(maximum_tokens):
-                    positions = torch.arange(cur_token_ids.shape[1], device=device).unsqueeze(0)
-                    out, _ = core(cur_token_ids, position_ids=positions)
-                    logits = lm_head_mod(out[:, -1])[0]
+                    logits = lm_head_mod(hidden[:, -1])[0]
                     token = _sample_token(logits, temperature=0.7, top_p=0.9)
                     if token in stop_tokens:
                         break
                     generated.append(token)
                     print(f"\r{progress_label}: {_format_progress_bar(len(generated), maximum_tokens)}", end="", flush=True)
-                    next_tok_tensor = torch.tensor([[token]], device=device, dtype=torch.long)
-                    cur_token_ids = torch.cat([cur_token_ids, next_tok_tensor], dim=1)
+
+                    if step + 1 == maximum_tokens:
+                        break
+
+                    next_tok = torch.tensor([[token]], device=device, dtype=torch.long)
+                    next_pos_t = torch.tensor([[next_pos]], device=device, dtype=torch.long)
+                    hidden, layer_states = _qwen35_forward_step(
+                        core, next_tok, next_pos_t, layer_states, compute_dtype
+                    )
+                    next_pos += 1
         finally:
             print(f"\r{progress_label}: {_format_progress_bar(len(generated), maximum_tokens)}. Completed!\n", flush=True)
 
@@ -1284,44 +1626,48 @@ def generate_with_forge_encoder(
         return clean_generated_text(res)
 
     token_ids = _build_prompt_tokens(tokenizer, prompt, model_type)
-    if hasattr(encoder, "process_tokens"):
-        embeddings, _, _, _ = encoder.process_tokens([token_ids], device)
-    elif hasattr(core, "embed_tokens"):
-        tokens = torch.tensor([token_ids], device=device, dtype=torch.long)
-        embeddings = core.embed_tokens(tokens)
-    else:
-        tokens = torch.tensor([token_ids], device=device, dtype=torch.long)
-        output_w = _output_weight(core, torch.float32, device)
-        embeddings = torch.nn.functional.embedding(tokens, output_w)
-
-    positions = torch.arange(embeddings.shape[1], device=device).unsqueeze(0)
-    next_position = int(positions[:, -1].max().item()) + 1
     compute_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else (torch.float16 if device.type == "cuda" else torch.float32)
 
-    has_lm_head = hasattr(core, "lm_head") and core.lm_head is not None and getattr(core.lm_head, "weight", None) is not None
-    if has_lm_head:
-        core.lm_head.to(device=device, dtype=compute_dtype)
-        output_weight = None
-    else:
-        output_weight = _output_weight(core, compute_dtype, device)
+    with torch.inference_mode():
+        if hasattr(encoder, "process_tokens"):
+            embeddings, _, _, _ = encoder.process_tokens([token_ids], device)
+        elif hasattr(core, "embed_tokens"):
+            tokens = torch.tensor([token_ids], device=device, dtype=torch.long)
+            embeddings = core.embed_tokens(tokens)
+        else:
+            tokens = torch.tensor([token_ids], device=device, dtype=torch.long)
+            output_w = _output_weight(core, torch.float32, device)
+            embeddings = torch.nn.functional.embedding(tokens, output_w)
 
-    embeddings = embeddings.to(compute_dtype)
-    hidden, cache = _forward_step(
-        core, embeddings, positions, [()] * len(core.layers)
-    )
-    cache = _reserve_cache(cache, min(maximum_tokens, 256))
+        positions = torch.arange(embeddings.shape[1], device=device).unsqueeze(0)
+        next_position = int(positions[:, -1].max().item()) + 1
 
-    stop_tokens = {151643, 151645}
-    if hasattr(tokenizer, "eos_token_id") and tokenizer.eos_token_id is not None:
-        stop_tokens.add(tokenizer.eos_token_id)
-    if hasattr(tokenizer, "pad_token_id") and tokenizer.pad_token_id is not None:
-        stop_tokens.add(tokenizer.pad_token_id)
+        has_lm_head = hasattr(core, "lm_head") and core.lm_head is not None and getattr(core.lm_head, "weight", None) is not None
+        if has_lm_head:
+            if not getattr(core.lm_head.weight, "is_quantized", False) and core.lm_head.weight.dtype in (torch.float16, torch.bfloat16, torch.float32):
+                core.lm_head.to(device=device, dtype=compute_dtype)
+            else:
+                core.lm_head.to(device=device)
+            output_weight = None
+        else:
+            output_weight = _output_weight(core, compute_dtype, device)
 
-    pos_rows = positions.shape[0]
-    generated = []
-    print(f"{progress_label}: {_format_progress_bar(0, maximum_tokens)}", end="", flush=True)
-    try:
-        with torch.inference_mode():
+        embeddings = embeddings.to(compute_dtype)
+        hidden, cache = _forward_step(
+            core, embeddings, positions, [()] * len(core.layers)
+        )
+        cache = _reserve_cache(cache, min(maximum_tokens, 256))
+
+        stop_tokens = {151643, 151645}
+        if hasattr(tokenizer, "eos_token_id") and tokenizer.eos_token_id is not None:
+            stop_tokens.add(tokenizer.eos_token_id)
+        if hasattr(tokenizer, "pad_token_id") and tokenizer.pad_token_id is not None:
+            stop_tokens.add(tokenizer.pad_token_id)
+
+        pos_rows = positions.shape[0]
+        generated = []
+        print(f"{progress_label}: {_format_progress_bar(0, maximum_tokens)}", end="", flush=True)
+        try:
             for step in range(maximum_tokens):
                 logits = _token_logits(core, hidden, output_weight)
                 token = _sample_token(logits, temperature=0.7, top_p=0.9)
@@ -1338,8 +1684,8 @@ def generate_with_forge_encoder(
                 next_positions = torch.full((pos_rows, 1), next_position, device=device, dtype=torch.long)
                 hidden, cache = _forward_step(core, next_embed, next_positions, cache)
                 next_position += 1
-    finally:
-        print(f"\r{progress_label}: {_format_progress_bar(len(generated), maximum_tokens)}. Completed!\n", flush=True)
+        finally:
+            print(f"\r{progress_label}: {_format_progress_bar(len(generated), maximum_tokens)}. Completed!\n", flush=True)
 
     result = tokenizer.decode(generated, skip_special_tokens=True)
     return clean_generated_text(result)
@@ -1358,8 +1704,9 @@ def run_prompt_enhancement(user_prompt: str, use_model_encoder: bool = False) ->
 
         # Check if encoder is capable of text generation
         encoders_info = scan_available_text_encoders()
-        encoder_meta = encoders_info.get(encoder_name, {})
-        can_generate = encoder_meta.get("can_generate", True) if encoder_name in encoders_info else not any(non_gen in encoder_name.lower() for non_gen in ("clip", "t5", "umt5", "vae"))
+        encoder_base = os.path.basename(encoder_name) if encoder_name else ""
+        encoder_meta = encoders_info.get(encoder_name) or encoders_info.get(encoder_base, {})
+        can_generate = encoder_meta.get("can_generate", True) if (encoder_name in encoders_info or encoder_base in encoders_info) else not any(non_gen in encoder_base.lower() for non_gen in ("clip", "t5", "umt5", "vae"))
 
         if not can_generate or not encoder_name:
             if encoder_name:
@@ -1368,10 +1715,7 @@ def run_prompt_enhancement(user_prompt: str, use_model_encoder: bool = False) ->
                 print("[Creative Prompt Enhancer] No compatible Forge encoder found for preset. Switched to Phi-4.")
             return run_phi4_with_encoder_swap(clean_user_prompt)
 
-        # MOSS Image / Qwen3.5 9B notification
-        if is_moss_qwen35:
-            print("[Creative Prompt Enhancer] Notice: Prompt generation with this encoder uses CPU.")
-
+        unloaded = temporarily_unload_forge_encoders()
         try:
             sys_prompt = get_system_prompt()
             full_prompt = f"{sys_prompt}\n\nUser request: {clean_user_prompt}"
@@ -1382,13 +1726,16 @@ def run_prompt_enhancement(user_prompt: str, use_model_encoder: bool = False) ->
             )
             if res and len(res.strip()) > 5:
                 return res
+            print("[Creative Prompt Enhancer] Model encoder returned empty output. Switched to Phi-4.")
+            _unload_forge_encoder_self_contained()
+            return run_phi4_enhancement(clean_user_prompt)
         except Exception as e:
             print(f"[Creative Prompt Enhancer] Model encoder error ({e}). Switched to Phi-4.")
-            return run_phi4_with_encoder_swap(clean_user_prompt)
+            _unload_forge_encoder_self_contained()
+            return run_phi4_enhancement(clean_user_prompt)
         finally:
             _unload_forge_encoder_self_contained()
-
-        return run_phi4_with_encoder_swap(clean_user_prompt)
+            restore_forge_encoders(unloaded)
 
     # Standard / Default standalone pipeline
     return run_phi4_with_encoder_swap(clean_user_prompt)

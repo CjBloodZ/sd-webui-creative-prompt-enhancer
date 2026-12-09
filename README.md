@@ -21,7 +21,7 @@ An extension for **Forge NEO** that transforms simple short prompts (in Russian 
      > Nothing is downloaded in advance when Forge starts. The Phi-4 model will begin downloading automatically only upon the first click of the **"Enhance"** button. Weights are saved to `models/text_encoder/Phi-4-bnb-4bit`. If the folder does not exist, the script creates it automatically.
    - **Use Model Text Encoder**: Enhances prompts using the active Forge preset's native text encoder (**Krea 2**, **Qwen 2.1**, **MOSS Image**, etc.).
      > ⚠️ **Important Notes**:
-     > - **MOSS Image**: Due to encoder and Forge architecture specifics, token generation runs on the **CPU** with heavy CPU load *(use at your own discretion)*.
+     > - **MOSS Image**: Powered on **GPU (CUDA)** with fast GDN+KV cache and smart VRAM swap.
      > - **Quantizations**: Tested on primary standard models; custom quantizations (`nvfp4`, `w4a8`) or other encoders were not extensively tested and might produce varied results or errors.
      > - **Auto-Fallback**: If the active preset text encoder does not support text generation (e.g. T5, CLIP, or Embedding-Only encoders like MiniMax H3 / Qwen3-VL 32B), the script automatically switches to **Phi-4** *(check console logs)*.
 3. **Enable Generation Enhancement**:
@@ -56,7 +56,7 @@ An extension for **Forge NEO** that transforms simple short prompts (in Russian 
      > При первом запуске Forge ничего заранее скачиваться не будет. Модель Phi-4 загружается автоматически только при первом её вызове (нажатии кнопки **«Enhance»**). Файлы сохраняются в папку `models/text_encoder/Phi-4-bnb-4bit`. Если такой папки нет, скрипт создаст её автоматически.
    - **Use Model Text Encoder**: Улучшение промпта силами родного энкодера активного пресета Forge (**Krea 2**, **Qwen 2.1**, **MOSS Image** и др.).
      > ⚠️ **Важные нюансы**:
-     > - **MOSS Image**: из-за специфики энкодера **Qwen3.5_9B** генерация выполняется через **CPU** с высокой нагрузкой на процессор *(используйте на свой страх и риск)*.
+     > - **MOSS Image**: энкодер **Qwen3.5_9B** работает полностью на **GPU (CUDA)** с быстрым GDN+KV-кэшем и умным свопом VRAM.
      > - **Квантования**: тесты проводились на **int8_convrot**; на других квантованиях (`nvfp4`, `w4a8`) или сторонних энкодерах возможны отличия в результатах или сбои.
      > - **Авто-переключение (fallback)**: если у выбранного пресета энкодер не поддерживает генерацию текста (например, T5, CLIP или Embedding-Only энкодеры вроде MiniMax H3 / Qwen3-VL 32B), скрипт автоматически переключится на **Phi-4** *(следите за информацией в консоли)*.
 3. **Enable Generation Enhancement**:
