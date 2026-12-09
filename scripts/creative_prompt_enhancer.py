@@ -802,7 +802,7 @@ def temporarily_unload_forge_encoders() -> list:
             if inner is not None:
                 cname = inner.__class__.__name__.lower()
                 if any(k in cname for k in ("text", "clip", "joint", "t5", "umt5", "qwen", "gemma", "ministral", "encoder")):
-                    if not any(skip in cname for skip in ("unet", "dit", "diffusion", "vae")):
+                    if not any(skip in cname for skip in ("unet", "dit", "diffusion", "vae", "autoencoder")):
                         is_encoder = True
 
         if is_encoder:
@@ -1106,15 +1106,19 @@ def _load_forge_encoder_self_contained(selected_model: str):
 
     fname_lower = os.path.basename(model_path).lower()
 
-    # Fast header inspection via safetensors keys
+    # Fast header inspection via safetensors keys & shapes
     keys = set()
+    tensor_shapes: dict[str, list[int]] = {}
     if model_path.endswith((".safetensors", ".sft")):
         try:
             import safetensors
             with safetensors.safe_open(model_path, framework="pt", device="cpu") as sf:
-                keys = set(sf.keys())
+                for k in sf.keys():
+                    keys.add(k)
+                    tensor_shapes[k] = list(sf.get_slice(k).get_shape())
         except Exception:
             keys = set()
+            tensor_shapes = {}
 
     has_linear_attn = any("linear_attn" in k for k in keys) or ("3.5" in fname_lower or "qwen35" in fname_lower)
     has_visual = any(
@@ -1128,10 +1132,8 @@ def _load_forge_encoder_self_contained(selected_model: str):
     if has_diffusion or any(t in fname_lower for t in ("clip", "t5", "umt5", "minimax", "h3", "32b")):
         raise ValueError(f"Model '{selected_model}' is a diffusion conditioning text encoder without text generation decoder (lm_head).")
 
-    # 1. Qwen 3.5 9B GDN (MOSS Image)
+    # 1. Qwen 3.5 GDN (9B / 4B / dynamic sizes - MOSS Image)
     if has_linear_attn or "3.5" in fname_lower or "qwen35" in fname_lower:
-        if "4b" in fname_lower and "9b" not in fname_lower:
-            raise ValueError(f"Qwen 3.5 4B ('{os.path.basename(model_path)}') is not supported as Qwen35_9B; falling back to Phi-4.")
         repo_path = os.path.abspath("backend/huggingface/OpenMOSS-Team/MOSS-Image-SFT")
         config_path = os.path.join(repo_path, "text_encoder")
         tok_path = os.path.join(repo_path, "tokenizer")
@@ -1141,14 +1143,63 @@ def _load_forge_encoder_self_contained(selected_model: str):
         sd = load_torch_file(model_path)
         quant_config = detect_quantization(sd)
 
-        from backend.nn.llm.llama import Qwen35_9B
+        for k, v in sd.items():
+            if k not in tensor_shapes and isinstance(v, torch.Tensor):
+                tensor_shapes[k] = list(v.shape)
+
+        from backend.nn.llm.llama import Qwen35_9B, Qwen35_9BConfig, Qwen35Transformer, _qwen35_layer_types
         from backend.text_processing.moss_image_engine import Qwen359BEngine
+
+        # Dynamically infer Qwen 3.5 dimensions (supports 9B, 4B, etc.)
+        emb_key = next((k for k in tensor_shapes if k.endswith("embed_tokens.weight")), None)
+        is_4b_hint = "4b" in fname_lower and "9b" not in fname_lower
+        inferred_vocab = tensor_shapes[emb_key][0] if emb_key and len(tensor_shapes[emb_key]) == 2 else 248320
+        inferred_hidden = tensor_shapes[emb_key][1] if emb_key and len(tensor_shapes[emb_key]) == 2 else (2560 if is_4b_hint else 4096)
+
+        layer_indices = {int(m.group(1)) for k in tensor_shapes if (m := re.search(r"layers\.(\d+)\.", k))}
+        inferred_layers = (max(layer_indices) + 1) if layer_indices else 32
+
+        gate_key = next((k for k in tensor_shapes if k.endswith("mlp.gate_proj.weight")), None)
+        inferred_inter = tensor_shapes[gate_key][0] if gate_key and len(tensor_shapes[gate_key]) >= 1 else (9216 if inferred_hidden == 2560 else 12288)
+
+        b_key = next((k for k in tensor_shapes if k.endswith("linear_attn.in_proj_b.weight")), None)
+        z_key = next((k for k in tensor_shapes if k.endswith("linear_attn.in_proj_z.weight")), None)
+        lin_v_heads = tensor_shapes[b_key][0] if b_key and len(tensor_shapes[b_key]) >= 1 else 32
+        lin_v_dim = (tensor_shapes[z_key][0] // lin_v_heads) if (z_key and len(tensor_shapes[z_key]) >= 1 and lin_v_heads) else 128
+
+        q_key = next((k for k in tensor_shapes if k.endswith("self_attn.q_proj.weight")), None)
+        k_key = next((k for k in tensor_shapes if k.endswith("self_attn.k_proj.weight")), None)
+        qn_key = next((k for k in tensor_shapes if k.endswith("self_attn.q_norm.weight")), None)
+        inferred_head_dim = tensor_shapes[qn_key][0] if qn_key and len(tensor_shapes[qn_key]) >= 1 else 256
+        inferred_attn_heads = (tensor_shapes[q_key][0] // (2 * inferred_head_dim)) if (q_key and len(tensor_shapes[q_key]) >= 1 and inferred_head_dim) else 16
+        inferred_kv_heads = (tensor_shapes[k_key][0] // inferred_head_dim) if (k_key and len(tensor_shapes[k_key]) >= 1 and inferred_head_dim) else 4
+
+        qwen35_cfg = Qwen35_9BConfig(
+            vocab_size=inferred_vocab,
+            hidden_size=inferred_hidden,
+            intermediate_size=inferred_inter,
+            num_hidden_layers=inferred_layers,
+            num_attention_heads=inferred_attn_heads,
+            num_key_value_heads=inferred_kv_heads,
+            linear_num_value_heads=lin_v_heads,
+            linear_value_head_dim=lin_v_dim,
+            layer_types=_qwen35_layer_types(inferred_layers),
+        )
+        qwen35_cfg.head_dim = inferred_head_dim
 
         device = memory_management.get_torch_device()
         with no_init_weights():
             with using_forge_operations(device=device, dtype=torch.bfloat16, manual_cast_enabled=True, extra_dtype=quant_config):
-                model = Qwen35_9B(config)
-                model.model.lm_head = torch.nn.Linear(4096, 248320, bias=False)
+                if inferred_hidden == 4096 and inferred_inter == 12288 and inferred_layers == 32:
+                    model = Qwen35_9B(config)
+                else:
+                    model = Qwen35_9B.__new__(Qwen35_9B)
+                    nn.Module.__init__(model)
+                    model.num_layers = qwen35_cfg.num_hidden_layers
+                    model.model = Qwen35Transformer(qwen35_cfg)
+                    model.visual = None
+                if has_lm_head:
+                    model.model.lm_head = torch.nn.Linear(inferred_hidden, inferred_vocab, bias=False)
 
         sd = state_dict_prefix_replace(
             sd,
@@ -1158,7 +1209,7 @@ def _load_forge_encoder_self_contained(selected_model: str):
                 "lm_head.": "model.lm_head.",
             },
         )
-        load_state_dict(model, sd, log_name="Qwen35_9B", ignore_start=["mtp", "visual"])
+        load_state_dict(model, sd, log_name=f"Qwen35_{inferred_hidden}", ignore_start=["mtp", "visual"])
         del sd
 
         clip = CLIP(model_dict={"qwen35_9b": model}, tokenizer_dict={"qwen35_9b": tokenizer})
@@ -1577,8 +1628,7 @@ def generate_with_forge_encoder(
 
     if is_qwen35:
         lm_head_mod = getattr(core, "lm_head", None) or getattr(getattr(core, "model", None), "lm_head", None)
-        if lm_head_mod is None:
-            raise ValueError("Qwen 3.5 encoder requires lm_head.")
+        output_weight = None if lm_head_mod is not None else _output_weight(core, compute_dtype, device)
 
         full_prompt = f"<|im_start|>user\n{prompt.strip()}<|im_end|>\n<|im_start|>assistant\n<think>\nDone.\n</think>\n"
         input_ids = list(tokenizer(full_prompt)["input_ids"])
@@ -1592,7 +1642,8 @@ def generate_with_forge_encoder(
             stop_tokens.add(tokenizer.pad_token_id)
 
         generated = []
-        print(f"[Creative Prompt Enhancer] Running Qwen 3.5 9B on {device} ({compute_dtype}) with GDN+KV cache...")
+        hidden_dim = getattr(getattr(core, "config", None), "hidden_size", "?")
+        print(f"[Creative Prompt Enhancer] Running Qwen 3.5 (dim={hidden_dim}) on {device} ({compute_dtype}) with GDN+KV cache...")
         print(f"{progress_label}: {_format_progress_bar(0, maximum_tokens)}", end="", flush=True)
         try:
             with torch.inference_mode():
@@ -1603,7 +1654,10 @@ def generate_with_forge_encoder(
                 next_pos = prompt_tokens.shape[1]
 
                 for step in range(maximum_tokens):
-                    logits = lm_head_mod(hidden[:, -1])[0]
+                    if lm_head_mod is not None:
+                        logits = lm_head_mod(hidden[:, -1])[0]
+                    else:
+                        logits = _token_logits(core, hidden, output_weight)
                     token = _sample_token(logits, temperature=0.7, top_p=0.9)
                     if token in stop_tokens:
                         break
@@ -2456,7 +2510,13 @@ class CreativePromptEnhancerScript(scripts.Script):
                 const root = (typeof gradioApp === 'function') ? gradioApp() : document;
                 const target = root.querySelector('#{target_name}_prompt textarea');
                 if (target && text && text.trim()) {{
-                    target.value = text;
+                    const existingTags = (target.value || '').match(/<(?:lora|lyco|hypernet):[^>]+>/gi) || [];
+                    const lowerText = text.toLowerCase();
+                    const missingTags = existingTags.filter(tag => !lowerText.includes(tag.toLowerCase()));
+                    const mergedText = missingTags.length > 0
+                        ? text.trimEnd() + ' ' + missingTags.join(' ')
+                        : text;
+                    target.value = mergedText;
                     target.scrollTop = 0;
                     target.dispatchEvent(new Event('input', {{ bubbles: true }}));
                     target.dispatchEvent(new Event('change', {{ bubbles: true }}));
@@ -2471,6 +2531,7 @@ class CreativePromptEnhancerScript(scripts.Script):
                             window.scrollTo({{ top: 0, behavior: 'smooth' }});
                         }}
                     }}, 30);
+                    return mergedText;
                 }}
                 return text;
             }}
@@ -2484,8 +2545,14 @@ class CreativePromptEnhancerScript(scripts.Script):
                 const root = (typeof gradioApp === 'function') ? gradioApp() : document;
                 const target = root.querySelector('#{target_name}_prompt textarea');
                 if (target) {{
-                    if (target.value !== text) {{
-                        target.value = text;
+                    const existingTags = (target.value || '').match(/<(?:lora|lyco|hypernet):[^>]+>/gi) || [];
+                    const lowerText = text.toLowerCase();
+                    const missingTags = existingTags.filter(tag => !lowerText.includes(tag.toLowerCase()));
+                    const mergedText = missingTags.length > 0
+                        ? text.trimEnd() + ' ' + missingTags.join(' ')
+                        : text;
+                    if (target.value !== mergedText) {{
+                        target.value = mergedText;
                         target.dispatchEvent(new Event('input', {{ bubbles: true }}));
                         target.dispatchEvent(new Event('change', {{ bubbles: true }}));
                     }}
@@ -2511,7 +2578,19 @@ class CreativePromptEnhancerScript(scripts.Script):
             }}
             """
 
-            def do_enhance(text, use_encoder, instant_gen):
+            def _preserve_lora_tags(enhanced_text: str, current_main_prompt: str) -> str:
+                if not enhanced_text or not current_main_prompt:
+                    return enhanced_text
+                tags = re.findall(r"<(?:lora|lyco|hypernet):[^>]+>", current_main_prompt, flags=re.IGNORECASE)
+                if not tags:
+                    return enhanced_text
+                lower_out = enhanced_text.lower()
+                missing = [t for t in tags if t.lower() not in lower_out]
+                if not missing:
+                    return enhanced_text
+                return f"{enhanced_text.rstrip()} {' '.join(missing)}"
+
+            def do_enhance(text, use_encoder, instant_gen, current_main=""):
                 try:
                     res = run_prompt_enhancement(text, use_model_encoder=use_encoder)
                 except Exception as e:
@@ -2527,7 +2606,7 @@ class CreativePromptEnhancerScript(scripts.Script):
                     print("[Creative Prompt Enhancer] Instant generation enabled: applying prompt and starting generation...")
 
                 if main_prompt_comp is not None:
-                    main_update = res if (instant_gen and has_result) else gr.update()
+                    main_update = _preserve_lora_tags(res, current_main) if (instant_gen and has_result) else gr.update()
                     return res, main_update, trigger_token
                 return res, trigger_token
 
@@ -2539,6 +2618,12 @@ class CreativePromptEnhancerScript(scripts.Script):
             def do_clear():
                 return "", ""
 
+            enhance_inputs = (
+                [input_prompt, use_model_encoder, instant_generation, main_prompt_comp]
+                if main_prompt_comp is not None
+                else [input_prompt, use_model_encoder, instant_generation]
+            )
+
             enhance_outputs = (
                 [enhanced_prompt, main_prompt_comp, instant_trigger]
                 if main_prompt_comp is not None
@@ -2547,7 +2632,7 @@ class CreativePromptEnhancerScript(scripts.Script):
 
             enhance_btn.click(
                 fn=do_enhance,
-                inputs=[input_prompt, use_model_encoder, instant_generation],
+                inputs=enhance_inputs,
                 outputs=enhance_outputs,
             ).then(
                 fn=None,
