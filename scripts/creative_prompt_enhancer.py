@@ -513,13 +513,14 @@ def get_text_encoder_search_dirs() -> list[str]:
 
 def _classify_encoder_entry(fname: str, full_path: str) -> dict:
     flock = fname.lower()
-    if "vae" in flock:
+    if "vae" in flock or "taesd" in flock:
         return {"name": fname, "path": full_path, "type": "VAE", "can_generate": False}
     if any(kw in flock for kw in ("clip", "t5", "umt5", "minimax", "h3", "32b")):
         return {"name": fname, "path": full_path, "type": "Embedding-Only", "can_generate": False}
-    if any(kw in flock for kw in ("qwen", "ernie", "ministral", "gemma", "phi-4", "llama")):
+    if any(kw in flock for kw in ("qwen", "ernie", "ministral", "gemma", "phi-4", "llama", "moss")):
         return {"name": fname, "path": full_path, "type": "Generative LLM", "can_generate": True, "device": "GPU"}
-    return {"name": fname, "path": full_path, "type": "Unknown", "can_generate": False}
+    # Unknown filename: allow inspection by tensor keys at runtime rather than blocking renamed files
+    return {"name": fname, "path": full_path, "type": "Text Encoder", "can_generate": True, "device": "GPU"}
 
 
 def resolve_text_encoder_path(selected_model: str) -> str:
@@ -676,73 +677,80 @@ def _resolve_encoder_for_preset_dynamically(preset: str, scanned: dict[str, dict
 
 def get_active_forge_encoder() -> tuple[str, str, bool]:
     """
-    Identifies the active Forge preset and dynamically resolves its text encoder
-    from user settings, loaded model objects, or scanned model files.
-    Works dynamically for any user without hardcoded filenames.
-    Returns: (preset_name, encoder_filename, is_qwen35_moss)
+    Resolves the currently selected or loaded Forge text encoder directly from
+    active Forge settings and loaded model state, independent of presets.
+    Returns: (preset_name, encoder_path_or_name, is_qwen35_moss)
     """
     opts = getattr(shared, "opts", None)
-    preset = getattr(opts, "forge_preset", None) if opts else None
+    preset = (getattr(opts, "forge_preset", None) or "").lower() if opts else ""
 
-    # Fallback to reading config.json if opts not loaded yet
-    if not preset:
-        try:
-            import json
-            cfg_path = os.path.abspath("config.json")
-            if os.path.exists(cfg_path):
-                with open(cfg_path, "r", encoding="utf-8") as f:
-                    cfg_data = json.load(f)
-                    preset = cfg_data.get("forge_preset", None)
-        except Exception:
-            pass
+    # 1. Prefer the live active Forge UI module list (independent of preset)
+    active_modules = getattr(opts, "forge_additional_modules", None) if opts else None
 
-    preset = (preset or "moss").lower()
-
-    preset_modules = getattr(opts, f"forge_additional_modules_{preset}", None) if opts else None
-    if not preset_modules and opts:
-        preset_modules = getattr(opts, "forge_additional_modules", [])
-    if not preset_modules:
+    # 2. Fallback to currently loaded Forge model parameters in memory
+    if not active_modules:
         try:
             from modules import sd_models
-            preset_modules = (getattr(sd_models.model_data, "forge_loading_parameters", None) or {}).get("additional_modules", [])
+            active_modules = (getattr(sd_models.model_data, "forge_loading_parameters", None) or {}).get("additional_modules", [])
         except Exception:
             pass
-    if not preset_modules:
+
+    # 3. Fallback to preset-specific module list or config.json
+    if not active_modules and opts and preset:
+        active_modules = getattr(opts, f"forge_additional_modules_{preset}", None)
+    if not active_modules:
         try:
             import json
             cfg_path = os.path.abspath("config.json")
             if os.path.exists(cfg_path):
                 with open(cfg_path, "r", encoding="utf-8") as f:
                     cfg_data = json.load(f)
-                    preset_modules = cfg_data.get(f"forge_additional_modules_{preset}", None)
-                    if not preset_modules:
-                        preset_modules = cfg_data.get("forge_additional_modules", [])
+                    if not preset:
+                        preset = (cfg_data.get("forge_preset", None) or "").lower()
+                    active_modules = cfg_data.get("forge_additional_modules") or (
+                        cfg_data.get(f"forge_additional_modules_{preset}", []) if preset else []
+                    )
         except Exception:
             pass
 
     encoder_name = ""
-    for mod in (preset_modules or []):
-        m_base = os.path.basename(str(mod)).lower()
-        # Exclude VAE files from text encoder detection
-        if "vae" in m_base or "/vae/" in str(mod).lower() or "\\vae\\" in str(mod).lower():
+    for mod in (active_modules or []):
+        mod_str = str(mod)
+        mod_low = mod_str.lower()
+        m_base = os.path.basename(mod_str).lower()
+        # Exclude VAE / Autoencoder / TAESD files from text encoder detection
+        if (
+            "vae" in m_base
+            or "taesd" in m_base
+            or m_base.startswith("ae.")
+            or "_ae." in m_base
+            or "-ae." in m_base
+            or "/vae/" in mod_low
+            or "\\vae\\" in mod_low
+        ):
             continue
-        if any(kw in m_base for kw in ("qwen", "ernie", "ministral", "gemma", "t5", "clip", "umt5", "llama", "phi")):
-            resolved = resolve_text_encoder_path(str(mod))
-            encoder_name = resolved if resolved else os.path.basename(str(mod))
-            break
+        resolved = resolve_text_encoder_path(mod_str)
+        candidate = resolved if resolved else os.path.basename(mod_str)
+        # Verify by safetensors header if available so renamed VAEs are also skipped
+        if resolved and resolved.lower().endswith((".safetensors", ".sft")) and os.path.isfile(resolved):
+            try:
+                import safetensors
+                with safetensors.safe_open(resolved, framework="pt", device="cpu") as sf:
+                    hdr_keys = list(sf.keys())[:40]
+                if any(k.startswith(("decoder.", "encoder.conv_in", "quant_conv", "post_quant_conv", "first_stage_model.")) for k in hdr_keys) and not any("embed_tokens" in k or "text_model" in k or "encoder.block." in k for k in hdr_keys):
+                    continue
+            except Exception:
+                pass
+        encoder_name = candidate
+        break
 
-    # If not explicitly configured, resolve dynamically from scanned files
-    if not encoder_name:
-        scanned = scan_available_text_encoders()
-        encoder_name = _resolve_encoder_for_preset_dynamically(preset, scanned)
-
+    enc_low = encoder_name.lower()
     is_moss_qwen35 = (
-        preset == "moss"
-        or ("qwen3.5" in encoder_name.lower())
-        or ("qwen35" in encoder_name.lower())
-        or (("3.5" in encoder_name.lower()) and ("9b" in encoder_name.lower()))
+        ("qwen3.5" in enc_low)
+        or ("qwen35" in enc_low)
+        or ("3.5" in enc_low)
     )
-    return preset, encoder_name, is_moss_qwen35
+    return preset or "auto", encoder_name, is_moss_qwen35
 
 
 def startup_background_check():
@@ -1128,11 +1136,15 @@ def _load_forge_encoder_self_contained(selected_model: str):
     ) or any(t in fname_lower for t in ("vl", "visual", "krea"))
     has_lm_head = any("lm_head" in k for k in keys)
     has_diffusion = any(k.startswith(("encoder.block.", "transformer.encoder.block.", "text_model.", "transformer.resblocks.")) for k in keys)
+    has_gemma2_norm = any("post_feedforward_layernorm" in k for k in keys)
+    has_deepstack = any("deepstack" in k for k in keys)
+    emb_key_hdr = next((k for k in tensor_shapes if k.endswith("embed_tokens.weight")), None)
+    hdr_hidden = tensor_shapes[emb_key_hdr][1] if (emb_key_hdr and len(tensor_shapes[emb_key_hdr]) == 2) else 0
 
-    if has_diffusion or any(t in fname_lower for t in ("clip", "t5", "umt5", "minimax", "h3", "32b")):
-        raise ValueError(f"Model '{selected_model}' is a diffusion conditioning text encoder without text generation decoder (lm_head).")
+    if has_diffusion or hdr_hidden >= 5120 or any(t in fname_lower for t in ("clip", "t5", "umt5", "minimax", "h3", "32b")):
+        raise ValueError(f"Model '{os.path.basename(model_path)}' is a diffusion conditioning text encoder without a compatible text generation decoder.")
 
-    # 1. Qwen 3.5 GDN (9B / 4B / dynamic sizes - MOSS Image)
+    # 1. Qwen 3.5 GDN (9B / 4B / dynamic sizes)
     if has_linear_attn or "3.5" in fname_lower or "qwen35" in fname_lower:
         repo_path = os.path.abspath("backend/huggingface/OpenMOSS-Team/MOSS-Image-SFT")
         config_path = os.path.join(repo_path, "text_encoder")
@@ -1217,8 +1229,11 @@ def _load_forge_encoder_self_contained(selected_model: str):
         encoder = engine.text_encoder
         model_type = "qwen35_9b"
 
-    # 2. Qwen 3-VL 8B (Qwen-Image 2.1)
-    elif has_visual and ("8b" in fname_lower or "2.1" in fname_lower or "qwenimage21" in fname_lower):
+    # 2. Qwen 3-VL 8B
+    elif has_visual and (
+        hdr_hidden == 4096
+        or (hdr_hidden == 0 and ("8b" in fname_lower or "2.1" in fname_lower or "qwenimage21" in fname_lower))
+    ):
         repo_path = os.path.abspath("backend/huggingface/Qwen/Qwen-Image-2.1")
         config_path = os.path.join(repo_path, "text_encoder")
         tok_path = os.path.join(repo_path, "tokenizer")
@@ -1247,8 +1262,12 @@ def _load_forge_encoder_self_contained(selected_model: str):
         encoder = engine.text_encoder
         model_type = "qwen3vl_8b"
 
-    # 3. Qwen 3-VL 4B (Krea 2 / Abliterated)
-    elif has_visual and ("4b" in fname_lower or "krea" in fname_lower) and not any(t in fname_lower for t in ("8b", "32b", "minimax")):
+    # 3. Qwen 3-VL 4B
+    elif has_visual and (
+        (has_deepstack and hdr_hidden == 2560)
+        or (hdr_hidden == 2560)
+        or (hdr_hidden == 0 and ("4b" in fname_lower or "krea" in fname_lower))
+    ):
         repo_path = os.path.abspath("backend/huggingface/krea/Krea-2-Raw")
         config_path = os.path.join(repo_path, "text_encoder")
         tok_path = os.path.join(repo_path, "tokenizer")
@@ -1277,8 +1296,11 @@ def _load_forge_encoder_self_contained(selected_model: str):
         encoder = engine.text_encoder
         model_type = "qwen3vl_4b"
 
-    # 4. Qwen 2.5-VL 7B (Qwen-Image)
-    elif has_visual and ("2.5" in fname_lower or "qwen25" in fname_lower or "7b" in fname_lower):
+    # 4. Qwen 2.5-VL 7B
+    elif has_visual and (
+        hdr_hidden == 3584
+        or (hdr_hidden == 0 and ("2.5" in fname_lower or "qwen25" in fname_lower or "7b" in fname_lower))
+    ):
         repo_path = os.path.abspath("backend/huggingface/Qwen/Qwen-Image")
         config_path = os.path.join(repo_path, "text_encoder")
         tok_path = os.path.join(repo_path, "tokenizer")
@@ -1308,7 +1330,7 @@ def _load_forge_encoder_self_contained(selected_model: str):
         model_type = "qwen25_7b"
 
     # 5. Gemma 2 2B
-    elif "gemma" in fname_lower:
+    elif has_gemma2_norm or "gemma" in fname_lower:
         tok_path = os.path.abspath("backend/huggingface/nvidia/PiD/tokenizer")
         tokenizer = AutoTokenizer.from_pretrained(tok_path)
 
@@ -1329,7 +1351,7 @@ def _load_forge_encoder_self_contained(selected_model: str):
         model_type = "gemma2"
 
     # 6. Ministral 3 3B / Ernie
-    elif "ministral" in fname_lower or "ernie" in fname_lower or "mistral" in fname_lower:
+    elif hdr_hidden == 3072 or "ministral" in fname_lower or "ernie" in fname_lower or "mistral" in fname_lower:
         tok_path = os.path.abspath("backend/huggingface/baidu/ERNIE-Image/tokenizer")
         tokenizer = AutoTokenizer.from_pretrained(tok_path)
 
@@ -1357,7 +1379,7 @@ def _load_forge_encoder_self_contained(selected_model: str):
         sd = load_torch_file(model_path)
         quant_config = detect_quantization(sd)
 
-        if "8b" in fname_lower:
+        if hdr_hidden == 4096 or (hdr_hidden == 0 and "8b" in fname_lower):
             from backend.nn.llm.llama import Qwen3_8B as TargetClass
         else:
             from backend.nn.llm.llama import Qwen3_4B as TargetClass
