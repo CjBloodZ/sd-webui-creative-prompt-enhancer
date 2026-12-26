@@ -1,0 +1,165 @@
+(function () {
+    "use strict";
+
+    const TABS = [
+        {
+            name: "txt2img",
+            origSelector: '#pe_t2i_enable_gen_enhancement input[type="checkbox"]',
+            promptRowSelector: "#txt2img_prompt_row",
+            tokenCounterSelector: "#txt2img_token_counter",
+        },
+        {
+            name: "img2img",
+            origSelector: '#pe_i2i_enable_gen_enhancement input[type="checkbox"]',
+            promptRowSelector: "#img2img_prompt_row",
+            tokenCounterSelector: "#img2img_token_counter",
+        },
+    ];
+
+    const LABEL_TEXT = "Generation Enhancement";
+    const TOOLTIP_TEXT =
+        "Enable Generation Enhancement (Krea 2, Qwen 2.1, MOSS Image) — * Experimental feature, may be unstable";
+
+    function appRoot() {
+        return typeof gradioApp === "function" ? gradioApp() : document;
+    }
+
+    function isTokenCounterVisible(root, selector) {
+        const el = root.querySelector(selector);
+        if (!el) {
+            return false;
+        }
+        const style = window.getComputedStyle(el);
+        return style.display !== "none" && style.visibility !== "hidden";
+    }
+
+    function buildToggleElement(tab, origCheckbox) {
+        const wrap = document.createElement("div");
+        wrap.id = `cpe_quick_wrap_${tab.name}`;
+        wrap.dataset.cpeTab = tab.name;
+
+        const label = document.createElement("label");
+        label.className = "cpe-quick-switch";
+        label.title = TOOLTIP_TEXT;
+
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.id = `cpe_quick_cb_${tab.name}`;
+        cb.checked = origCheckbox.checked;
+        cb.disabled = origCheckbox.disabled;
+        cb.setAttribute("aria-label", TOOLTIP_TEXT);
+
+        const text = document.createElement("span");
+        text.className = "cpe-quick-label";
+        text.textContent = LABEL_TEXT;
+
+        label.appendChild(cb);
+        label.appendChild(text);
+        wrap.appendChild(label);
+
+        cb.addEventListener("change", () => {
+            const root = appRoot();
+            const currentOrig = root.querySelector(tab.origSelector);
+            if (!currentOrig) {
+                return;
+            }
+            if (currentOrig.checked !== cb.checked) {
+                // Click the hidden original Gradio checkbox so Svelte updates its reactive state.
+                currentOrig.click();
+                // Fallback if a browser/state blocked native click toggling inside a collapsed accordion.
+                if (currentOrig.checked !== cb.checked) {
+                    currentOrig.checked = cb.checked;
+                    currentOrig.dispatchEvent(new Event("input", { bubbles: true }));
+                    currentOrig.dispatchEvent(new Event("change", { bubbles: true }));
+                }
+            }
+        });
+
+        return wrap;
+    }
+
+    function bindOriginalListener(tab, origCheckbox) {
+        if (origCheckbox.dataset.cpeQuickBound === "1") {
+            return;
+        }
+        origCheckbox.dataset.cpeQuickBound = "1";
+        origCheckbox.addEventListener("change", () => {
+            const root = appRoot();
+            const quickCb = root.querySelector(`#cpe_quick_cb_${tab.name}`);
+            if (quickCb && quickCb.checked !== origCheckbox.checked) {
+                quickCb.checked = origCheckbox.checked;
+            }
+        });
+    }
+
+    function mountOrSyncTab(tab) {
+        const root = appRoot();
+        const origCheckbox = root.querySelector(tab.origSelector);
+        const promptRow = root.querySelector(tab.promptRowSelector);
+        if (!origCheckbox || !promptRow) {
+            return;
+        }
+
+        bindOriginalListener(tab, origCheckbox);
+
+        let wrap = root.querySelector(`#cpe_quick_wrap_${tab.name}`);
+        if (!wrap) {
+            wrap = buildToggleElement(tab, origCheckbox);
+        }
+
+        const quickCb = wrap.querySelector(`#cpe_quick_cb_${tab.name}`);
+        if (quickCb) {
+            if (quickCb.checked !== origCheckbox.checked) {
+                quickCb.checked = origCheckbox.checked;
+            }
+            if (quickCb.disabled !== origCheckbox.disabled) {
+                quickCb.disabled = origCheckbox.disabled;
+            }
+        }
+
+        // Prefer placing cleanly on the right side of small-translate's row if present;
+        // otherwise place a compact bar right above the prompt row.
+        const translatorRow = root.querySelector(`.prompt-translator-row[data-tab="${tab.name}"]`);
+        const avoidCounter = isTokenCounterVisible(root, tab.tokenCounterSelector);
+
+        if (translatorRow) {
+            wrap.className = avoidCounter
+                ? "cpe-quick-inline cpe-has-token-counter"
+                : "cpe-quick-inline";
+            if (wrap.parentElement !== translatorRow) {
+                translatorRow.appendChild(wrap);
+            }
+        } else {
+            wrap.className = avoidCounter
+                ? "cpe-quick-bar cpe-has-token-counter"
+                : "cpe-quick-bar";
+            if (
+                promptRow.parentElement &&
+                (wrap.parentElement !== promptRow.parentElement || wrap.nextElementSibling !== promptRow)
+            ) {
+                promptRow.parentElement.insertBefore(wrap, promptRow);
+            }
+        }
+    }
+
+    function syncAll() {
+        for (const tab of TABS) {
+            mountOrSyncTab(tab);
+        }
+    }
+
+    if (typeof onUiLoaded === "function") {
+        onUiLoaded(syncAll);
+    }
+    if (typeof onAfterUiUpdate === "function") {
+        onAfterUiUpdate(syncAll);
+    }
+    if (typeof onUiTabChange === "function") {
+        onUiTabChange(syncAll);
+    }
+    if (document.readyState !== "loading") {
+        syncAll();
+    } else {
+        document.addEventListener("DOMContentLoaded", syncAll);
+    }
+})();
