@@ -5,12 +5,16 @@
         {
             name: "txt2img",
             origSelector: '#pe_t2i_enable_gen_enhancement input[type="checkbox"]',
+            toprowSelector: "#txt2img_toprow",
+            promptContainerSelector: "#txt2img_prompt_container",
             promptRowSelector: "#txt2img_prompt_row",
             tokenCounterSelector: "#txt2img_token_counter",
         },
         {
             name: "img2img",
             origSelector: '#pe_i2i_enable_gen_enhancement input[type="checkbox"]',
+            toprowSelector: "#img2img_toprow",
+            promptContainerSelector: "#img2img_prompt_container",
             promptRowSelector: "#img2img_prompt_row",
             tokenCounterSelector: "#img2img_token_counter",
         },
@@ -117,9 +121,12 @@
             }
         }
 
-        // Prefer placing cleanly on the right side of small-translate's row if present;
-        // otherwise place a compact bar right above the prompt row.
+        // Prefer placing cleanly on the right side of small-translate's row if present.
+        // Otherwise place a compact bar ABOVE #*_toprow (Default/Scrollable/Accordion)
+        // or #*_prompt_container (Compact) so we never disrupt flex layout inside prompt rows.
         const translatorRow = root.querySelector(`.prompt-translator-row[data-tab="${tab.name}"]`);
+        const toprow = root.querySelector(tab.toprowSelector);
+        const promptContainer = root.querySelector(tab.promptContainerSelector);
         const avoidCounter = isTokenCounterVisible(root, tab.tokenCounterSelector);
 
         if (translatorRow) {
@@ -130,14 +137,17 @@
                 translatorRow.appendChild(wrap);
             }
         } else {
-            wrap.className = avoidCounter
+            const anchor = toprow || promptContainer || promptRow;
+            const barHasCounter = avoidCounter && anchor !== toprow;
+            wrap.className = barHasCounter
                 ? "cpe-quick-bar cpe-has-token-counter"
                 : "cpe-quick-bar";
             if (
-                promptRow.parentElement &&
-                (wrap.parentElement !== promptRow.parentElement || wrap.nextElementSibling !== promptRow)
+                anchor &&
+                anchor.parentElement &&
+                (wrap.parentElement !== anchor.parentElement || wrap.nextElementSibling !== anchor)
             ) {
-                promptRow.parentElement.insertBefore(wrap, promptRow);
+                anchor.parentElement.insertBefore(wrap, anchor);
             }
         }
     }
