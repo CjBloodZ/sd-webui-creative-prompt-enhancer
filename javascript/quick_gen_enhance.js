@@ -28,6 +28,17 @@
         return typeof gradioApp === "function" ? gradioApp() : document;
     }
 
+    function isQuickToggleEnabled() {
+        if (
+            typeof opts !== "undefined" &&
+            opts &&
+            typeof opts.cpe_show_quick_gen_toggle === "boolean"
+        ) {
+            return opts.cpe_show_quick_gen_toggle;
+        }
+        return true;
+    }
+
     function isTokenCounterVisible(root, selector) {
         const el = root.querySelector(selector);
         if (!el) {
@@ -98,6 +109,14 @@
 
     function mountOrSyncTab(tab) {
         const root = appRoot();
+        const existingWrap = root.querySelector(`#cpe_quick_wrap_${tab.name}`);
+        if (!isQuickToggleEnabled()) {
+            if (existingWrap && existingWrap.parentElement) {
+                existingWrap.parentElement.removeChild(existingWrap);
+            }
+            return;
+        }
+
         const origCheckbox = root.querySelector(tab.origSelector);
         const promptRow = root.querySelector(tab.promptRowSelector);
         if (!origCheckbox || !promptRow) {
@@ -106,7 +125,7 @@
 
         bindOriginalListener(tab, origCheckbox);
 
-        let wrap = root.querySelector(`#cpe_quick_wrap_${tab.name}`);
+        let wrap = existingWrap;
         if (!wrap) {
             wrap = buildToggleElement(tab, origCheckbox);
         }
@@ -160,6 +179,12 @@
 
     if (typeof onUiLoaded === "function") {
         onUiLoaded(syncAll);
+    }
+    if (typeof onOptionsAvailable === "function") {
+        onOptionsAvailable(syncAll);
+    }
+    if (typeof onOptionsChanged === "function") {
+        onOptionsChanged(syncAll);
     }
     if (typeof onAfterUiUpdate === "function") {
         onAfterUiUpdate(syncAll);

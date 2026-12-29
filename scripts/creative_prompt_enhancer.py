@@ -24,7 +24,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from backend.args import dynamic_args
-from modules import scripts, shared
+from modules import script_callbacks, scripts, shared
 from modules.paths_internal import models_path
 
 # =========================================================================
@@ -2803,3 +2803,18 @@ def get_system_prompt() -> str:
         return zlib.decompress(base64.b64decode(_INTERNAL_BLOB)).decode("utf-8")
     except Exception:
         return "Enhance the user's prompt for aesthetic visual generation."
+
+
+def _register_cpe_ui_settings():
+    section = ("creative_prompt_enhancer", "Creative Prompt Enhancer")
+    shared.opts.add_option(
+        "cpe_show_quick_gen_toggle",
+        shared.OptionInfo(
+            True,
+            "Show Generation Enhancement quick toggle above prompt box",
+            section=section,
+        ),
+    )
+
+
+script_callbacks.on_ui_settings(_register_cpe_ui_settings)
